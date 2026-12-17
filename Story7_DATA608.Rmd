@@ -1,0 +1,314 @@
+---
+title: "Can the Fed Fight Inflation Without Costing Americans Their Jobs?"
+author: "Lakeranie Boodram"
+subtitle: "DATA 608 | Story 2 | January 2001–December 2025"
+output:
+  html_document:
+    self_contained: true
+    theme: flatly
+    code_folding: hide
+    toc: false
+    fig_width: 9
+    fig_height: 4.8
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, warning=FALSE, message=FALSE,
+                      fig.align="center", dpi=140)
+options(timeout=120)
+library(httr)
+library(jsonlite)
+```
+
+**Target audience:** Working adults and families who feel the effects of changing prices and job security but may not have a background in economics.
+
+**Storytelling framework: Freytag's Pyramid.** The story begins with everyday costs (exposition), builds tension through periods of job loss (rising action), reaches a turning point when inflation surges (climax), follows the Fed's response and economic recovery (falling action), and ends with an answer to the research question (resolution).
+
+# 1. The same budget buys less
+
+Think about going to the supermarket with the same money you had years ago. You purchase the same stuff, but your total comes to a higher amount at the cash register. While you still need a paying job to make those payments.
+
+The Federal Reserve, often referred to as the Fed, has to address both scenarios. According to Congress, the Fed is tasked with keeping prices stable and promoting employment. Although raising the interest rates is likely to reduce the inflation rate, it might also be detrimental to the employers.
+
+**The question:** Has the Fed been able to fulfill both parts of its mandate over the past 25 complete calendar years?
+
+```{r data-retrieval}
+# BLS Public Data API: unregistered requests cover up to 10 years.
+# Request monthly CPI and unemployment in three batches.
+get_bls <- function(first, last) {
+  response <- POST(
+    "https://api.bls.gov/publicAPI/v2/timeseries/data/",
+    body=list(seriesid=c("CUSR0000SA0", "LNS14000000"),
+              startyear=as.character(first), endyear=as.character(last)),
+    encode="json"
+  )
+  stop_for_status(response)
+  result <- fromJSON(content(response, as="text", encoding="UTF-8"),
+                     simplifyVector=FALSE)
+  if (result$status != "REQUEST_SUCCEEDED")
+    stop(paste("BLS request failed:", paste(result$message, collapse=" ")))
+  do.call(rbind, lapply(result$Results$series, function(s) {
+    rows <- Filter(function(x) grepl("^M(0[1-9]|1[0-2])$", x$period), s$data)
+    data.frame(
+      date=as.Date(vapply(rows, function(x)
+        paste0(x$year, "-", substring(x$period,2), "-01"), "")),
+      value=as.numeric(vapply(rows, function(x) x$value, "")),
+      series=s$seriesID
+    )
+  }))
+}
+bls <- rbind(get_bls(2000,2009), get_bls(2010,2019), get_bls(2020,2025))
+
+# FRED public graph CSV service; a key is not needed for this endpoint.
+# FEDFUNDS is the monthly average effective federal funds rate.
+# PCEPI is included because the Fed's official target refers to PCE.
+get_fred <- function(id) {
+  url <- paste0("https://fred.stlouisfed.org/graph/fredgraph.csv?id=", id,
+                "&cosd=2000-01-01&coed=2025-12-31")
+  raw <- read.csv(url, na.strings=c(".", "", "NA"))
+  names(raw)[1:2] <- c("date", "value")
+  data.frame(date=as.Date(raw$date), value=as.numeric(raw$value))
+}
+funds <- get_fred("FEDFUNDS")
+pce <- get_fred("PCEPI")
+
+# Align all observations to calendar months, keeping missing values visible.
+d <- data.frame(date=seq(as.Date("2000-01-01"),
+                         as.Date("2025-12-01"), by="month"))
+lookup <- function(x) x$value[match(d$date,x$date)]
+d$cpi <- lookup(subset(bls, series=="CUSR0000SA0"))
+d$unemployment <- lookup(subset(bls, series=="LNS14000000"))
+d$funds <- lookup(funds)
+d$pce <- lookup(pce)
+stopifnot(all(vapply(d[-1],function(x) sum(is.finite(x))>280, logical(1))))
+
+# Year-over-year inflation. The extra year supplies the 2001 comparison.
+yoy <- function(x) c(rep(NA_real_,12),100*(x[13:length(x)] /
+                           x[1:(length(x)-12)]-1))
+d$cpi_inflation <- yoy(d$cpi)
+d$pce_inflation <- yoy(d$pce)
+d <- subset(d, date >= as.Date("2001-01-01"))
+stopifnot(nrow(d)==300)
+write.csv(d, "Story2_data.csv", row.names=FALSE)
+```
+
+```{r chart-functions, include=FALSE}
+ink <- "#172E40"
+blue <- "#177A90"    # CPI and basket cost
+orange <- "#B75320"  # unemployment
+purple <- "#6654A0"  # PCE inflation
+green <- "#357B57"   # federal funds rate
+gray <- "#5D6972"
+muted <- "#9AA9B2"
+fmt <- function(x) sprintf("%.1f", x)
+month <- function(x) format(x, "%B %Y")
+short_month <- function(x) format(x, "%b %Y")
+peak <- function(data, col) data[which.max(data[[col]]), ]
+recent <- subset(d, date >= as.Date("2020-01-01"))
+cpi_peak <- peak(recent, "cpi_inflation")
+job_peak <- peak(d, "unemployment")
+recession_peak <- peak(subset(d, date >= as.Date("2007-01-01") &
+                               date <= as.Date("2010-12-01")), "unemployment")
+rate_peak <- peak(recent, "funds")
+rate_start <- subset(d, date == as.Date("2022-01-01"))
+latest <- tail(d[complete.cases(d[, c("cpi_inflation", "pce_inflation",
+                                     "unemployment", "funds")]), ], 1)
+start <- subset(recent, date == cpi_peak$date)
+stopifnot(nrow(start)==1, nrow(latest)==1, nrow(rate_start)==1,
+          all(is.finite(unlist(start[c("cpi_inflation", "pce_inflation",
+                                      "unemployment", "funds")]))),
+          is.finite(rate_start$funds), is.finite(d$cpi[1]))
+
+# A consistent chart design with a takeaway inside every plot.
+line_chart <- function(data, y, label, color, title,
+                       target=NULL, extra=NULL, highlight=NULL,
+                       zero=TRUE, compact=FALSE) {
+  par(mar=c(if(compact) 2.7 else 3.4, 4.7, 3.3, 1.2),
+      las=1, col.axis=gray, col.lab=ink, fg=gray,
+      bty="n", cex.axis=.83, cex.lab=.9, xpd=FALSE)
+  yy <- data[[y]]
+  rng <- range(c(yy, if(zero) 0, target, extra), na.rm=TRUE)
+  pad <- max(diff(rng)*.13, .15)
+  plot(data$date, yy, type="n", ylim=c(rng[1]-pad*.22, rng[2]+pad),
+       xlab="", ylab=label, xaxt="n")
+  ticks <- seq(as.Date(format(min(data$date), "%Y-01-01")),
+               max(data$date), by=if(nrow(data)>100) "5 years" else "1 year")
+  if (nrow(data)>100) {
+    ticks <- sort(unique(c(ticks, as.Date(format(max(data$date), "%Y-01-01")))))
+  }
+  axis.Date(1, at=ticks, format="%Y")
+  abline(h=axTicks(2), col="#E2E8EC", lwd=.8)
+  if (!is.null(target)) abline(h=target, col=gray, lty=2, lwd=1.5)
+  if (is.null(highlight)) {
+    lines(data$date, yy, col=color, lwd=2.6)
+  } else {
+    lines(data$date, yy, col=muted, lwd=1.6)
+    lines(data$date[highlight], yy[highlight], col=color, lwd=3)
+  }
+  mtext(title, side=3, adj=0, line=1.1, col=ink, font=2,
+        cex=if(compact) .86 else 1.05)
+}
+
+mark <- function(data, col, label, color, pos=3, cex=.82) {
+  points(data$date, data[[col]], pch=21, bg=color, col="white",
+         cex=1.45, lwd=1.2)
+  text(data$date, data[[col]], labels=label,
+       pos=pos, offset=.65, col=ink, cex=cex, font=2)
+}
+
+point_change <- function(a, b) sprintf("%+.1f percentage points", b-a)
+```
+
+```{r cost, fig.cap="Source: U.S. Bureau of Labor Statistics, CPI-U. Monthly index, rebased to January 2001 = 100."}
+d$basket <- 100*d$cpi/d$cpi[1]
+first_basket <- head(d[!is.na(d$basket), ], 1)
+last_basket <- tail(d[!is.na(d$basket), ], 1)
+increase <- last_basket$basket - first_basket$basket
+line_chart(d, "basket", "Cost of a $100 basket ($)", blue,
+           paste0("A $100 basket now costs about $", round(last_basket$basket)),
+           zero=FALSE)
+mark(first_basket, "basket", "$100 in Jan 2001", blue, pos=4)
+mark(last_basket, "basket",
+     paste0("$", round(last_basket$basket), " in ", short_month(last_basket$date)),
+     blue, pos=2)
+```
+
+A basket of goods costing \$100 in January 2001 would cost about \$`r round(tail(na.omit(d$basket),1))` at the last available CPI observation in 2025, based on the national CPI. This is not the exact bill for every family, but it helps explain why people care about inflation.
+
+# 2. When the economy slows, jobs are at risk
+
+```{r jobs, fig.cap="Source: U.S. Bureau of Labor Statistics, civilian unemployment rate (LNS14000000)."}
+line_chart(d, "unemployment", "Unemployment (%)", orange,
+           "Job losses spiked during two major economic crises")
+mark(recession_peak, "unemployment",
+     paste0("Great Recession aftermath: ", fmt(recession_peak$unemployment), "%"),
+     orange, pos=3, cex=.78)
+mark(job_peak, "unemployment",
+     paste0("COVID-19: ", fmt(job_peak$unemployment), "%"),
+     orange, pos=2)
+```
+
+During the Great Recession and the COVID-19 pandemic, unemployment climbed. The highest monthly unemployment rate in this study was `r fmt(job_peak$unemployment)`% in `r month(job_peak$date)`.
+
+When unemployment is high, fewer people have money to spend, and businesses may struggle. That is one reason the Fed may lower interest rates when the economy is weak.
+
+# 3. The turning point: prices rise after the pandemic
+
+```{r inflation, fig.cap="Sources: BLS CPI-U and BEA PCE price index via FRED (PCEPI). Rates are changes from the same month one year earlier. The dashed line shows the Fed's longer-run PCE target from 2012 onward."}
+line_chart(d, "cpi_inflation", "Annual inflation (%)", blue,
+           paste0("Post-pandemic CPI inflation peaked at ", fmt(cpi_peak$cpi_inflation), "%"),
+           extra=d$pce_inflation)
+lines(d$date, d$pce_inflation, col=purple, lwd=1.8)
+# The official PCE target was established in 2012.
+segments(as.Date("2012-01-01"), 2, max(d$date), 2,
+         col=gray, lty=2, lwd=1.6)
+legend("topleft", c("CPI inflation", "PCE inflation", "2% PCE target (since 2012)"),
+       col=c(blue,purple,gray), lty=c(1,1,2), lwd=c(2,2,1.6),
+       bty="n", cex=.78)
+mark(cpi_peak, "cpi_inflation",
+     paste0(short_month(cpi_peak$date), ": ", fmt(cpi_peak$cpi_inflation), "%"),
+     blue, pos=2)
+```
+
+After the pandemic began, inflation became the next major challenge. CPI inflation reached `r fmt(cpi_peak$cpi_inflation)`% in `r month(cpi_peak$date)`, the highest point from 2020 through 2025 in these data.
+
+The Fed's longer-run inflation target is 2%, measured by the Personal Consumption Expenditures (PCE) price index. CPI is also useful because it tracks consumer prices, but it is not the exact measure the Fed targets.
+
+# 4. The Fed responds
+
+```{r rates, fig.cap="Source: Federal Reserve via FRED, FEDFUNDS. Monthly effective federal funds rate."}
+line_chart(d, "funds", "Federal funds rate (%)", green,
+           "The Fed raised rates sharply after inflation surged",
+           highlight=d$date >= rate_start$date & d$date <= rate_peak$date)
+mark(rate_start, "funds",
+     paste0("Jan 2022: ", fmt(rate_start$funds), "%"), green, pos=2)
+mark(rate_peak, "funds",
+     paste0("2022–25 high: ", fmt(rate_peak$funds), "%"),
+     green, pos=2)
+```
+
+
+The federal funds rate dropped during the Great Recession and it remained low for many years thereafter. It dropped once more in 2020 amid the economic disruption from the pandemic. However, as inflation increased, the Federal Reserve reversed its course. The monthly effective rate peaked at the `r fmt(rate_peak$funds)`% rate in the month of `r month(rate_peak$date)` in the 2020–2025 time frame.
+
+Higher rates can make borrowing more expensive. This can slow spending and inflation, although it can also slow hiring. Changes do not take effect overnight.
+
+# 5. Did inflation come down without a large increase in unemployment?
+
+```{r recent, fig.height=9.2, fig.cap="Sources: BLS, BEA and Federal Reserve. Each panel uses the same time window; different vertical scales reflect different measures."}
+par(mfrow=c(3,1))
+
+# Compare the same two months in all panels; keep the earlier context muted.
+comparison_panel <- function(col, label, color, title, target=NULL) {
+  line_chart(recent, col, label, color, title,
+             target=target,
+             highlight=recent$date >= start$date & recent$date <= latest$date,
+             compact=TRUE)
+  abline(v=c(start$date, latest$date), col="#CDD6DC", lty=3)
+  if (!is.null(target))
+    text(min(recent$date), target, "2% PCE target",
+         pos=4, cex=.72, col=gray)
+  mark(start, col, paste0(short_month(start$date), ": ", fmt(start[[col]]), "%"),
+       color, pos=if(col=="unemployment") 2 else 3, cex=.76)
+  mark(latest, col, paste0(short_month(latest$date), ": ", fmt(latest[[col]]), "%"),
+       color, pos=2, cex=.76)
+}
+comparison_panel("cpi_inflation", "CPI inflation (%)", blue,
+                 paste0("CPI inflation: ", point_change(start$cpi_inflation, latest$cpi_inflation)))
+comparison_panel("pce_inflation", "PCE inflation (%)", purple,
+                 paste0("PCE inflation: ", point_change(start$pce_inflation, latest$pce_inflation)),
+                 target=2)
+comparison_panel("unemployment", "Unemployment (%)", orange,
+                 paste0("Unemployment: ", point_change(start$unemployment, latest$unemployment)))
+par(mfrow=c(1,1))
+```
+
+```{r compare, echo=FALSE}
+compare <- data.frame(
+  Measure=c("CPI inflation (%)","PCE inflation (%)",
+            "Unemployment (%)","Federal funds rate (%)"),
+  At_CPI_peak=c(start$cpi_inflation,start$pce_inflation,
+                 start$unemployment,start$funds),
+  End_of_study=c(latest$cpi_inflation,latest$pce_inflation,
+                 latest$unemployment,latest$funds))
+names(compare)[2:3] <- c(month(start$date),month(latest$date))
+knitr::kable(compare,digits=1,caption="Comparing the CPI inflation peak with the last month that has all four measures.")
+```
+
+By `r month(latest$date)`, CPI inflation was `r fmt(latest$cpi_inflation)`% and PCE inflation was `r fmt(latest$pce_inflation)`%. Unemployment was `r fmt(latest$unemployment)`%, compared with `r fmt(start$unemployment)`% at the CPI inflation peak.
+
+The most significant point in the story is that while inflation levels decreased from those observed during the pandemic, unemployment levels never went back up to what they were in 2020. That said, a decline in inflation means the average costs in daily lives went down too.
+
+# 6. My answer: progress, but not perfect control
+Although the Federal Reserve made improvements toward attaining its goals, it was not able to keep inflation low and employment high during the whole 25-year period consistently. The financial crisis examples in these charts demonstrate how hard it can be to balance these objectives.
+
+We can see from the period after the pandemic that there is potential for inflation to go down without unemployment increasing dramatically. However, it does not mean the Federal Reserve alone is the reason for inflation. Many other factors also influence the price levels and the state of unemployment.
+
+The Fed does not use a fixed unemployment target. A low unemployment rate alone does not prove maximum employment has been achieved. And while 2% is its longer-run PCE inflation goal, this numerical target was formally stated in 2012; it is a reference rather than a retroactive pass/fail test for 2001–2011.
+
+**My conclusion:** The Fed can influence inflation and employment, but it cannot fully control either one. Its performance depends on the economic conditions it faces.
+
+---
+
+## How the data was collected
+
+This study spans over 300 calendar months, ranging from January 2001 through December 2025. 2000 is used only to establish the initial year-over-year inflation comparison. Consumer price index and unemployment levels are drawn directly from the BLS public data API; federal funds and PCE rates are acquired from the FRED CSV service.  All of the charts are created using base R graphics.  The pieces of code used to retrieve the data are accessible through the Code buttons.
+
+There are no missing data imputations – all missing observations remain empty on the charts.  Due to missing data, statistical revisions, and the descriptive character of this research, the conclusions drawn are circumscribed.
+
+```{r completeness, echo=FALSE}
+knitr::kable(data.frame(Series=c("CPI index","CPI inflation",
+   "PCE inflation","Unemployment","Federal funds rate"),
+   Missing_months=sapply(d[c("cpi","cpi_inflation","pce_inflation",
+       "unemployment","funds")],function(x) sum(is.na(x))),
+   row.names=NULL))
+```
+
+## References
+
+- [BLS Public Data API](https://www.bls.gov/developers/) — CPI-U (CUSR0000SA0) and civilian unemployment rate (LNS14000000).
+- [BLS CPI series ID documentation](https://www.bls.gov/cpi/factsheets/cpi-series-ids.htm).
+- [FRED: Effective Federal Funds Rate (FEDFUNDS)](https://fred.stlouisfed.org/series/FEDFUNDS).
+- [FRED: PCE Price Index (PCEPI), Bureau of Economic Analysis](https://fred.stlouisfed.org/series/PCEPI).
+- [Federal Reserve: Monetary policy goals and how it works](https://www.federalreserve.gov/monetarypolicy/monetary-policy-what-are-its-goals-how-does-it-work.htm).
+
+
